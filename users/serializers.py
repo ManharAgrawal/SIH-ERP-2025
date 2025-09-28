@@ -1,17 +1,21 @@
 from rest_framework import serializers
-from django.contrib.auth.models import User
+from users.models import CustomUser
 
 class UserSerializer(serializers.ModelSerializer):
-    password = serializers.CharField(write_only=True)
+    password = serializers.CharField(write_only=True)  # hide password in responses
 
     class Meta:
-        model = User
-        fields = ('id', 'username', 'email', 'password')
+        model = CustomUser
+        fields = ('id', 'username', 'email', 'password', 'phone_number', 'user_role', 'profile_pic')
 
     def create(self, validated_data):
-        user = User.objects.create_user(
-            username=validated_data['username'],
+        user = CustomUser(
             email=validated_data['email'],
-            password=validated_data['password']
+            username=validated_data['username'],
+            phone_number=validated_data['phone_number'],
+            user_role=validated_data.get('user_role', 'student'),
+            profile_pic=validated_data.get('profile_pic', None)
         )
+        user.set_password(validated_data['password'])  # hash password
+        user.save()
         return user
