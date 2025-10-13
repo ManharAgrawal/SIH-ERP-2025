@@ -2,38 +2,28 @@ from rest_framework import permissions, status
 from rest_framework.response import Response
 from rest_framework.views import APIView
 from django.contrib.auth import authenticate
-from users.models import CustomUser
 from users.serializers import UserSerializer
 
-# Register
 class RegisterView(APIView):
     permission_classes = [permissions.AllowAny]
 
     def post(self, request):
-        import pdb;pdb.set_trace()
         serializer = UserSerializer(data=request.data)
         if serializer.is_valid():
-            # Save user with hashed password
-            user = serializer.save()
-            user.set_password(request.data.get("password"))
-            user.save()
-
+            serializer.save()
             return Response(
                 {"message": "Registration successful", "user": serializer.data},
                 status=status.HTTP_201_CREATED,
             )
-
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
-# Login
 class LoginView(APIView):
     permission_classes = [permissions.AllowAny]
 
     def post(self, request):
         email = request.data.get("email")
         password = request.data.get("password")
-        # Authenticate using Django built-in method
-        user = authenticate(request, email=email, password=password)
+        user = authenticate(request, username=email, password=password)
         if user is not None:
             return Response(
                 {
