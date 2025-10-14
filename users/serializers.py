@@ -9,13 +9,12 @@ class UserSerializer(serializers.ModelSerializer):
         fields = ('id', 'username', 'email', 'password', 'phone_number', 'user_role', 'profile_pic')
 
     def create(self, validated_data):
-        user = CustomUser(
-            email=validated_data['email'],
-            username=validated_data.get('username'),
-            phone_number=validated_data.get('phone_number'),
-            user_role=validated_data.get('user_role', 'student'),
-            profile_pic=validated_data.get('profile_pic')
+        # Use the CustomUserManager's create_user method for proper user creation
+        password = validated_data.pop('password')
+        email = validated_data.pop('email')
+        user = CustomUser.objects.create_user(
+            email=email,
+            password=password,
+            **validated_data
         )
-        user.set_password(validated_data['password'])
-        user.save()
         return user
