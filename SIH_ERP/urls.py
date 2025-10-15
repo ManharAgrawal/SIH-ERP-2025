@@ -35,7 +35,10 @@ schema_view = get_schema_view(
 
 urlpatterns = [
     path('admin/', admin.site.urls),
-    path('', include('users.urls')),
+    path('api/users/', include('users.urls')),
+    path('api/students/', include('students.urls')),
+    path('api/allocations/', include('allocations.urls')),
+    path('api/', include('staff.urls')),
 
     # Swagger UI
     re_path(r'^swagger(?P<format>\.json|\.yaml)$',schema_view.without_ui(cache_timeout=0), name='schema-json'),
@@ -43,4 +46,3 @@ urlpatterns = [
     path('redoc/', schema_view.with_ui('redoc', cache_timeout=0),name='schema-redoc'), #http://127.0.0.1:8000/redoc/
 
 ] + static(settings.MEDIA_URL, document_root=settings.MEDIA_ROOT)
-
