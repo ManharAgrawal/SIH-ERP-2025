@@ -53,6 +53,7 @@ INSTALLED_APPS = [
     'students',
     'staff',
     'allocations',
+    'results',
 ]
 
 MIDDLEWARE = [
@@ -265,6 +266,16 @@ LOGGING = {
             'propagate': False,
         },
         'erp': {
+            'handlers': ['console', 'file', 'error_file'],
+            'level': 'INFO',
+            'propagate': False,
+        },
+        'results': {
+            'handlers': ['console', 'file', 'error_file'],
+            'level': 'INFO',
+            'propagate': False,
+        },
+        'allocations': {
             'handlers': ['console', 'file', 'error_file'],
             'level': 'INFO',
             'propagate': False,
