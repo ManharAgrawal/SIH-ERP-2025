@@ -1,4 +1,4 @@
-from rest_framework import viewsets, status, permissions
+from rest_framework import viewsets, status, permissions, mixins
 from rest_framework.decorators import action
 from rest_framework.response import Response
 from rest_framework.permissions import IsAuthenticated
@@ -11,6 +11,7 @@ from .serializers import (
     HostelSerializer, CourseSerializer, HostelSummarySerializer,
     CourseSummarySerializer, HostelAllocationSerializer, CourseAllocationSerializer
 )
+from .ml_models import get_predictor
 
 logger = logging.getLogger('allocations')
 
@@ -21,15 +22,20 @@ class IsStaffOrAdmin(permissions.BasePermission):
         return request.user.is_authenticated and request.user.user_role in ['staff', 'admin']
 
 
-class HostelViewSet(viewsets.ModelViewSet):
-    """ViewSet for Hostel CRUD operations"""
+class HostelViewSet(mixins.CreateModelMixin,
+                    mixins.RetrieveModelMixin,
+                    mixins.UpdateModelMixin,
+                    mixins.DestroyModelMixin,
+                    mixins.ListModelMixin,
+                    viewsets.GenericViewSet):
+    """ViewSet for Hostel operations - Read for all, Write for staff/admin only"""
     queryset = Hostel.objects.all()
     serializer_class = HostelSerializer
     permission_classes = [IsAuthenticated]
     
     def get_permissions(self):
         """Set permissions based on action"""
-        if self.action in ['list', 'retrieve', 'hostel_summary']:
+        if self.action in ['list', 'retrieve', 'hostel_summary', 'availability']:
             # Anyone authenticated can view
             return [IsAuthenticated()]
         else:
@@ -92,17 +98,122 @@ class HostelViewSet(viewsets.ModelViewSet):
             'is_available': hostel.is_seat_available(),
             'occupancy_percentage': round((hostel.get_booked_seats() / hostel.total_seats * 100), 2) if hostel.total_seats > 0 else 0
         })
+    
+    @swagger_auto_schema(
+        operation_description="Predict hostel allocation chance using ML model based on distance and availability",
+        request_body=openapi.Schema(
+            type=openapi.TYPE_OBJECT,
+            properties={
+                'college_address': openapi.Schema(type=openapi.TYPE_STRING, description='College/School full address'),
+                'student_address': openapi.Schema(type=openapi.TYPE_STRING, description='Student permanent address'),
+                'entrance_score': openapi.Schema(type=openapi.TYPE_NUMBER, description='Entrance exam score (0-100)', default=75),
+                'priority_score': openapi.Schema(type=openapi.TYPE_NUMBER, description='Priority score (0-100)', default=50),
+            },
+            required=['college_address', 'student_address']
+        ),
+        responses={200: openapi.Response(
+            'ML Prediction Result',
+            openapi.Schema(
+                type=openapi.TYPE_OBJECT,
+                properties={
+                    'hostel_name': openapi.Schema(type=openapi.TYPE_STRING),
+                    'allocation_chance_percentage': openapi.Schema(type=openapi.TYPE_NUMBER),
+                    'prediction': openapi.Schema(type=openapi.TYPE_STRING),
+                    'recommendation': openapi.Schema(type=openapi.TYPE_STRING),
+                    'distance_km': openapi.Schema(type=openapi.TYPE_NUMBER),
+                    'available_seats': openapi.Schema(type=openapi.TYPE_INTEGER),
+                }
+            )
+        )}
+    )
+    
+    @action(detail=True, methods=['post'])
+    def predict_allocation(self, request, pk=None):
+        """
+        Use ML model to predict hostel allocation chance
+        Calculates distance between college and student address dynamically
+        """
+        try:
+            hostel = self.get_object()
+            
+            # Get request data
+            college_address = request.data.get('college_address')
+            student_address = request.data.get('student_address')
+            entrance_score = float(request.data.get('entrance_score', 75))
+            priority_score = float(request.data.get('priority_score', 50))
+            
+            if not college_address or not student_address:
+                return Response(
+                    {'error': 'Both college_address and student_address are required'},
+                    status=status.HTTP_400_BAD_REQUEST
+                )
+            
+            # Get ML predictor
+            predictor = get_predictor()
+            
+            # Calculate distance
+            logger.info(f"Calculating distance from {college_address} to {student_address}")
+            distance = predictor.calculate_distance(college_address, student_address)
+            
+            if distance is None:
+                return Response(
+                    {'error': 'Could not calculate distance. Please verify the addresses are correct and in India.'},
+                    status=status.HTTP_400_BAD_REQUEST
+                )
+            
+            # Get hostel capacity info
+            capacity_info = predictor.calculate_hostel_capacity(hostel)
+            
+            # Make prediction
+            prediction_result = predictor.predict_allocation_chance(
+                distance=distance,
+                available_seats=capacity_info['available_seats'],
+                occupancy_rate=capacity_info['occupancy_rate'],
+                entrance_score=entrance_score,
+                priority_score=priority_score
+            )
+            
+            # Add hostel information
+            prediction_result['hostel_info'] = {
+                'hostel_name': hostel.name,
+                'hostel_type': hostel.hostel_type,
+                'location': hostel.location,
+                'total_capacity': capacity_info['total_capacity'],
+                'booked_seats': capacity_info['booked_seats'],
+                'available_seats': capacity_info['available_seats'],
+                'occupancy_rate': capacity_info['occupancy_rate']
+            }
+            
+            logger.info(f"Prediction for {hostel.name}: {prediction_result['allocation_chance_percentage']}%")
+            
+            return Response(prediction_result)
+            
+        except ValueError as e:
+            return Response(
+                {'error': f'Invalid input: {str(e)}'},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+        except Exception as e:
+            logger.error(f"Error in ML prediction: {str(e)}")
+            return Response(
+                {'error': f'Prediction failed: {str(e)}'},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR
+            )
 
-
-class CourseViewSet(viewsets.ModelViewSet):
-    """ViewSet for Course CRUD operations"""
+class CourseViewSet(mixins.CreateModelMixin,
+                    mixins.RetrieveModelMixin,
+                    mixins.UpdateModelMixin,
+                    mixins.DestroyModelMixin,
+                    mixins.ListModelMixin,
+                    viewsets.GenericViewSet):
+    """ViewSet for Course operations - Read for all, Write for staff/admin only"""
     queryset = Course.objects.all()
     serializer_class = CourseSerializer
     permission_classes = [IsAuthenticated]
     
     def get_permissions(self):
         """Set permissions based on action"""
-        if self.action in ['list', 'retrieve', 'course_summary']:
+        if self.action in ['list', 'retrieve', 'course_summary', 'availability']:
             # Anyone authenticated can view
             return [IsAuthenticated()]
         else:
@@ -283,3 +394,117 @@ class AllocationStatisticsViewSet(viewsets.ViewSet):
                 'occupancy_percentage': round((course_admitted / course_total_seats * 100), 2) if course_total_seats > 0 else 0
             }
         })
+    
+    @swagger_auto_schema(
+        operation_description="Compare allocation chances across all available hostels using ML",
+        request_body=openapi.Schema(
+            type=openapi.TYPE_OBJECT,
+            properties={
+                'college_address': openapi.Schema(type=openapi.TYPE_STRING, description='College/School full address'),
+                'student_address': openapi.Schema(type=openapi.TYPE_STRING, description='Student permanent address'),
+                'entrance_score': openapi.Schema(type=openapi.TYPE_NUMBER, description='Entrance exam score (0-100)', default=75),
+                'priority_score': openapi.Schema(type=openapi.TYPE_NUMBER, description='Priority score (0-100)', default=50),
+                'hostel_type': openapi.Schema(type=openapi.TYPE_STRING, description='Filter by hostel type (boys/girls/mixed)', required=False),
+            },
+            required=['college_address', 'student_address']
+        ),
+        responses={200: 'List of hostels with allocation predictions'}
+    )
+    @action(detail=False, methods=['post'])
+    def compare_hostels(self, request):
+        """
+        Compare allocation chances across all available hostels
+        Returns sorted list by allocation chance percentage
+        """
+        try:
+            # Get request data
+            college_address = request.data.get('college_address')
+            student_address = request.data.get('student_address')
+            entrance_score = float(request.data.get('entrance_score', 75))
+            priority_score = float(request.data.get('priority_score', 50))
+            hostel_type = request.data.get('hostel_type')
+            
+            if not college_address or not student_address:
+                return Response(
+                    {'error': 'Both college_address and student_address are required'},
+                    status=status.HTTP_400_BAD_REQUEST
+                )
+            
+            # Get ML predictor
+            predictor = get_predictor()
+            
+            # Calculate distance once
+            logger.info(f"Calculating distance from {college_address} to {student_address}")
+            distance = predictor.calculate_distance(college_address, student_address)
+            
+            if distance is None:
+                return Response(
+                    {'error': 'Could not calculate distance. Please verify the addresses are correct and in India.'},
+                    status=status.HTTP_400_BAD_REQUEST
+                )
+            
+            # Get all active hostels
+            hostels = Hostel.objects.filter(is_active=True)
+            if hostel_type:
+                hostels = hostels.filter(hostel_type=hostel_type)
+            
+            if not hostels.exists():
+                return Response(
+                    {'error': 'No active hostels found'},
+                    status=status.HTTP_404_NOT_FOUND
+                )
+            
+            # Predict for each hostel
+            predictions = []
+            for hostel in hostels:
+                capacity_info = predictor.calculate_hostel_capacity(hostel)
+                
+                # Skip hostels with no available seats
+                if capacity_info['available_seats'] <= 0:
+                    continue
+                
+                prediction = predictor.predict_allocation_chance(
+                    distance=distance,
+                    available_seats=capacity_info['available_seats'],
+                    occupancy_rate=capacity_info['occupancy_rate'],
+                    entrance_score=entrance_score,
+                    priority_score=priority_score
+                )
+                
+                predictions.append({
+                    'hostel_id': hostel.id,
+                    'hostel_name': hostel.name,
+                    'hostel_type': hostel.hostel_type,
+                    'location': hostel.location,
+                    'allocation_chance_percentage': prediction['allocation_chance_percentage'],
+                    'recommendation': prediction['recommendation'],
+                    'status': prediction['status'],
+                    'available_seats': capacity_info['available_seats'],
+                    'total_capacity': capacity_info['total_capacity'],
+                    'occupancy_rate': capacity_info['occupancy_rate']
+                })
+            
+            # Sort by allocation chance (highest first)
+            predictions.sort(key=lambda x: x['allocation_chance_percentage'], reverse=True)
+            
+            return Response({
+                'distance_from_college_km': round(distance, 2),
+                'total_hostels_analyzed': len(predictions),
+                'hostels_with_availability': len(predictions),
+                'entrance_score': entrance_score,
+                'priority_score': priority_score,
+                'predictions': predictions,
+                'best_option': predictions[0] if predictions else None
+            })
+            
+        except ValueError as e:
+            return Response(
+                {'error': f'Invalid input: {str(e)}'},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+        except Exception as e:
+            logger.error(f"Error in hostel comparison: {str(e)}")
+            return Response(
+                {'error': f'Comparison failed: {str(e)}'},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR
+            )

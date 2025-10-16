@@ -53,6 +53,7 @@ class Student(models.Model):
     city = models.CharField(max_length=100, blank=True, null=True)
     state = models.CharField(max_length=100, blank=True, null=True)
     pincode = models.CharField(max_length=10, blank=True, null=True)
+    parent_email = models.EmailField(blank=True, null=True, help_text="Parent/Guardian email for notifications")
     
     # Academic Information
     previous_school = models.CharField(max_length=200, blank=True, null=True)

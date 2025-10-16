@@ -3,7 +3,6 @@ from rest_framework.decorators import action
 from rest_framework.response import Response
 from rest_framework.permissions import IsAuthenticated
 from django.conf import settings
-from django.core.mail import send_mail
 from drf_yasg.utils import swagger_auto_schema
 from drf_yasg import openapi
 import razorpay
@@ -17,6 +16,13 @@ from .serializers import (
     StudentSerializer, AdmissionFormSerializer, StudentStatusSerializer,
     HostelApplicationSerializer, TransactionSerializer,
     PaymentInitiateSerializer, PaymentVerifySerializer
+)
+from .utils import (
+    send_admission_confirmation_email, send_payment_success_email,
+    send_payment_failed_email, send_refund_confirmation_email,
+    send_parent_admission_notification, send_parent_progress_report,
+    send_hostel_application_email, calculate_payment_summary,
+    get_due_payments_list
 )
 
 logger = logging.getLogger('students')
@@ -119,17 +125,9 @@ class StudentViewSet(viewsets.ModelViewSet):
                 
                 logger.info(f"Admission form submitted by {request.user.erp_id}")
                 
-                # Send confirmation email
-                try:
-                    send_mail(
-                        subject='Admission Form Submitted Successfully',
-                        message=f'Dear {serializer.validated_data["first_name"]},\n\nYour admission form has been submitted successfully. We will review your application and get back to you soon.\n\nBest Regards,\nERP Team',
-                        from_email=settings.DEFAULT_FROM_EMAIL,
-                        recipient_list=[request.user.email],
-                        fail_silently=True,
-                    )
-                except Exception as e:
-                    logger.error(f"Failed to send email: {str(e)}")
+                # Send confirmation email using utils
+                student_obj = request.user.student_profile if hasattr(request.user, 'student_profile') else serializer.instance
+                send_admission_confirmation_email(student_obj, request.user.email)
                 
                 return Response(
                     {
@@ -301,6 +299,170 @@ class StudentViewSet(viewsets.ModelViewSet):
         except Exception as e:
             logger.error(f"Error fetching course subjects: {str(e)}")
             return Response({'error': str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+    
+    @swagger_auto_schema(
+        operation_description="Send admission notification to parent email (Staff/Admin only)",
+        request_body=openapi.Schema(
+            type=openapi.TYPE_OBJECT,
+            properties={
+                'student_id': openapi.Schema(type=openapi.TYPE_INTEGER, description='Student ID'),
+                'parent_email': openapi.Schema(type=openapi.TYPE_STRING, description='Parent email address'),
+            },
+            required=['student_id', 'parent_email']
+        ),
+        responses={200: 'Parent notification sent successfully'}
+    )
+    @action(detail=False, methods=['post'], permission_classes=[IsStaffOrAdmin])
+    def send_parent_notification(self, request):
+        """Send admission notification to parent when student passes entrance and gets admission"""
+        try:
+            student_id = request.data.get('student_id')
+            parent_email = request.data.get('parent_email')
+            
+            if not student_id or not parent_email:
+                return Response(
+                    {'error': 'student_id and parent_email are required'},
+                    status=status.HTTP_400_BAD_REQUEST
+                )
+            
+            try:
+                student = Student.objects.get(id=student_id)
+            except Student.DoesNotExist:
+                return Response({'error': 'Student not found'}, status=status.HTTP_404_NOT_FOUND)
+            
+            # Check if student has passed entrance and is admitted
+            if not student.entrance_exam_passed:
+                return Response(
+                    {'error': 'Student has not passed the entrance exam yet'},
+                    status=status.HTTP_400_BAD_REQUEST
+                )
+            
+            if student.admission_status not in ['admitted', 'entrance_exam_passed', 'video_interview_passed', 'counseling_passed']:
+                return Response(
+                    {'error': 'Student is not in admitted status'},
+                    status=status.HTTP_400_BAD_REQUEST
+                )
+            
+            # Update parent email in student profile
+            student.parent_email = parent_email
+            student.save()
+            
+            # Send notification
+            success = send_parent_admission_notification(student, parent_email)
+            
+            if success:
+                logger.info(f"Parent notification sent to {parent_email} for student {student.user.erp_id}")
+                return Response({
+                    'message': 'Parent notification sent successfully',
+                    'student_erp_id': student.user.erp_id,
+                    'parent_email': parent_email
+                })
+            else:
+                return Response(
+                    {'error': 'Failed to send email. Please check the email address and try again.'},
+                    status=status.HTTP_500_INTERNAL_SERVER_ERROR
+                )
+        except Exception as e:
+            logger.error(f"Error sending parent notification: {str(e)}")
+            return Response({'error': str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+    
+    @swagger_auto_schema(
+        operation_description="Send progress report to parent (Staff/Admin only)",
+        request_body=openapi.Schema(
+            type=openapi.TYPE_OBJECT,
+            properties={
+                'student_id': openapi.Schema(type=openapi.TYPE_INTEGER, description='Student ID'),
+                'attendance_percentage': openapi.Schema(type=openapi.TYPE_NUMBER, description='Attendance percentage'),
+                'include_results': openapi.Schema(type=openapi.TYPE_BOOLEAN, description='Include results summary'),
+            },
+            required=['student_id']
+        ),
+        responses={200: 'Progress report sent successfully'}
+    )
+    @action(detail=False, methods=['post'], permission_classes=[IsStaffOrAdmin])
+    def send_progress_report(self, request):
+        """Send progress report to parent with attendance and results"""
+        try:
+            student_id = request.data.get('student_id')
+            attendance_percentage = request.data.get('attendance_percentage')
+            include_results = request.data.get('include_results', True)
+            
+            if not student_id:
+                return Response({'error': 'student_id is required'}, status=status.HTTP_400_BAD_REQUEST)
+            
+            try:
+                student = Student.objects.get(id=student_id)
+            except Student.DoesNotExist:
+                return Response({'error': 'Student not found'}, status=status.HTTP_404_NOT_FOUND)
+            
+            if not student.parent_email:
+                return Response(
+                    {'error': 'Parent email not found. Please add parent email first.'},
+                    status=status.HTTP_400_BAD_REQUEST
+                )
+            
+            # Get results summary if requested
+            results_summary = None
+            if include_results:
+                from results.models import StudentResult
+                results = StudentResult.objects.filter(student=student, is_published=True)
+                
+                if results.exists():
+                    total_percentage = sum(
+                        (float(r.total_marks) / 500) * 100 if r.total_marks else 0
+                        for r in results
+                    )
+                    avg_percentage = round(total_percentage / results.count(), 2)
+                    
+                    # Determine grade
+                    if avg_percentage >= 90:
+                        grade = 'A+'
+                    elif avg_percentage >= 80:
+                        grade = 'A'
+                    elif avg_percentage >= 70:
+                        grade = 'B+'
+                    elif avg_percentage >= 60:
+                        grade = 'B'
+                    elif avg_percentage >= 50:
+                        grade = 'C'
+                    elif avg_percentage >= 40:
+                        grade = 'D'
+                    else:
+                        grade = 'F'
+                    
+                    results_summary = {
+                        'total_subjects': Subject.objects.filter(
+                            course__course_name=student.course_applied,
+                            is_active=True
+                        ).count(),
+                        'results_published': results.count(),
+                        'average_percentage': avg_percentage,
+                        'overall_grade': grade
+                    }
+            
+            # Send progress report
+            success = send_parent_progress_report(
+                student,
+                student.parent_email,
+                attendance_percentage,
+                results_summary
+            )
+            
+            if success:
+                logger.info(f"Progress report sent to {student.parent_email} for student {student.user.erp_id}")
+                return Response({
+                    'message': 'Progress report sent successfully',
+                    'student_erp_id': student.user.erp_id,
+                    'parent_email': student.parent_email
+                })
+            else:
+                return Response(
+                    {'error': 'Failed to send email. Please try again.'},
+                    status=status.HTTP_500_INTERNAL_SERVER_ERROR
+                )
+        except Exception as e:
+            logger.error(f"Error sending progress report: {str(e)}")
+            return Response({'error': str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
 
 class HostelApplicationViewSet(viewsets.ModelViewSet):
@@ -357,17 +519,8 @@ class HostelApplicationViewSet(viewsets.ModelViewSet):
         
         logger.info(f"Hostel application submitted by {self.request.user.erp_id}")
         
-        # Send confirmation email
-        try:
-            send_mail(
-                subject='Hostel Application Submitted',
-                message=f'Dear {student.first_name},\n\nYour hostel application has been submitted successfully. We will review your application and get back to you soon.\n\nBest Regards,\nERP Team',
-                from_email=settings.DEFAULT_FROM_EMAIL,
-                recipient_list=[self.request.user.email],
-                fail_silently=True,
-            )
-        except Exception as e:
-            logger.error(f"Failed to send email: {str(e)}")
+        # Send confirmation email using utils
+        send_hostel_application_email(student, self.request.user.email)
 
 
 # Initialize Razorpay client
@@ -503,17 +656,8 @@ class PaymentViewSet(viewsets.ViewSet):
                 
                 logger.info(f"Payment verified for {request.user.erp_id} - Payment ID: {razorpay_payment_id}")
                 
-                # Send confirmation email
-                try:
-                    send_mail(
-                        subject='Payment Successful',
-                        message=f'Dear {student.first_name},\n\nYour payment of ₹{transaction.amount} has been received successfully.\n\nTransaction ID: {razorpay_payment_id}\nRemaining Fee: ₹{student.get_remaining_fee()}\n\nBest Regards,\nERP Team',
-                        from_email=settings.DEFAULT_FROM_EMAIL,
-                        recipient_list=[request.user.email],
-                        fail_silently=True,
-                    )
-                except Exception as e:
-                    logger.error(f"Failed to send email: {str(e)}")
+                # Send confirmation email using utils
+                send_payment_success_email(student, transaction, request.user.email)
                 
                 return Response({
                     'message': 'Payment verified successfully',
@@ -554,4 +698,216 @@ class PaymentViewSet(viewsets.ViewSet):
             return Response({'error': 'Student profile not found'}, status=status.HTTP_404_NOT_FOUND)
         except Exception as e:
             logger.error(f"Error fetching payment history: {str(e)}")
+            return Response({'error': str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+    
+    @swagger_auto_schema(
+        operation_description="Get comprehensive payment summary including all transaction statistics",
+        responses={200: openapi.Schema(
+            type=openapi.TYPE_OBJECT,
+            properties={
+                'total_fee': openapi.Schema(type=openapi.TYPE_NUMBER),
+                'amount_paid': openapi.Schema(type=openapi.TYPE_NUMBER),
+                'remaining_fee': openapi.Schema(type=openapi.TYPE_NUMBER),
+                'payment_status': openapi.Schema(type=openapi.TYPE_STRING),
+                'total_transactions': openapi.Schema(type=openapi.TYPE_INTEGER),
+                'successful_payments': openapi.Schema(type=openapi.TYPE_INTEGER),
+                'failed_payments': openapi.Schema(type=openapi.TYPE_INTEGER),
+                'pending_payments': openapi.Schema(type=openapi.TYPE_INTEGER),
+                'refunded_payments': openapi.Schema(type=openapi.TYPE_INTEGER),
+            }
+        )}
+    )
+    @action(detail=False, methods=['get'])
+    def summary(self, request):
+        """Get comprehensive payment summary"""
+        try:
+            student = request.user.student_profile
+            summary = calculate_payment_summary(student)
+            return Response(summary)
+        except Student.DoesNotExist:
+            return Response({'error': 'Student profile not found'}, status=status.HTTP_404_NOT_FOUND)
+        except Exception as e:
+            logger.error(f"Error fetching payment summary: {str(e)}")
+            return Response({'error': str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+    
+    @swagger_auto_schema(
+        operation_description="Get list of due payments",
+        responses={200: openapi.Schema(
+            type=openapi.TYPE_OBJECT,
+            properties={
+                'total_due': openapi.Schema(type=openapi.TYPE_NUMBER),
+                'due_payments': openapi.Schema(type=openapi.TYPE_ARRAY, items=openapi.Schema(type=openapi.TYPE_OBJECT)),
+            }
+        )}
+    )
+    @action(detail=False, methods=['get'])
+    def due_payments(self, request):
+        """Get list of due payments for the student"""
+        try:
+            student = request.user.student_profile
+            due_list = get_due_payments_list(student)
+            
+            return Response({
+                'total_due': float(student.get_remaining_fee()),
+                'payment_status': student.payment_status,
+                'due_payments': due_list
+            })
+        except Student.DoesNotExist:
+            return Response({'error': 'Student profile not found'}, status=status.HTTP_404_NOT_FOUND)
+        except Exception as e:
+            logger.error(f"Error fetching due payments: {str(e)}")
+            return Response({'error': str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+    
+    @swagger_auto_schema(
+        operation_description="Get successful payment transactions",
+        responses={200: TransactionSerializer(many=True)}
+    )
+    @action(detail=False, methods=['get'])
+    def successful_payments(self, request):
+        """Get list of successful payment transactions"""
+        try:
+            student = request.user.student_profile
+            transactions = Transaction.objects.filter(student=student, status='success')
+            serializer = TransactionSerializer(transactions, many=True)
+            
+            total_successful = sum(float(t.amount) for t in transactions)
+            
+            return Response({
+                'count': transactions.count(),
+                'total_amount': total_successful,
+                'transactions': serializer.data
+            })
+        except Student.DoesNotExist:
+            return Response({'error': 'Student profile not found'}, status=status.HTTP_404_NOT_FOUND)
+        except Exception as e:
+            logger.error(f"Error fetching successful payments: {str(e)}")
+            return Response({'error': str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+    
+    @swagger_auto_schema(
+        operation_description="Get failed payment transactions",
+        responses={200: TransactionSerializer(many=True)}
+    )
+    @action(detail=False, methods=['get'])
+    def failed_payments(self, request):
+        """Get list of failed payment transactions"""
+        try:
+            student = request.user.student_profile
+            transactions = Transaction.objects.filter(student=student, status='failed')
+            serializer = TransactionSerializer(transactions, many=True)
+            
+            return Response({
+                'count': transactions.count(),
+                'transactions': serializer.data,
+                'message': 'These payments were not successful. Please try again or contact support.'
+            })
+        except Student.DoesNotExist:
+            return Response({'error': 'Student profile not found'}, status=status.HTTP_404_NOT_FOUND)
+        except Exception as e:
+            logger.error(f"Error fetching failed payments: {str(e)}")
+            return Response({'error': str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+    
+    @swagger_auto_schema(
+        operation_description="Mark a payment as failed (Staff/Admin only)",
+        request_body=openapi.Schema(
+            type=openapi.TYPE_OBJECT,
+            properties={
+                'transaction_id': openapi.Schema(type=openapi.TYPE_INTEGER, description='Transaction ID'),
+                'reason': openapi.Schema(type=openapi.TYPE_STRING, description='Reason for failure'),
+            },
+            required=['transaction_id']
+        ),
+        responses={200: 'Payment marked as failed'}
+    )
+    @action(detail=False, methods=['post'], permission_classes=[IsStaffOrAdmin])
+    def mark_failed(self, request):
+        """Mark a payment as failed (Staff/Admin only)"""
+        try:
+            transaction_id = request.data.get('transaction_id')
+            reason = request.data.get('reason', 'Payment processing failed')
+            
+            if not transaction_id:
+                return Response({'error': 'transaction_id is required'}, status=status.HTTP_400_BAD_REQUEST)
+            
+            try:
+                transaction = Transaction.objects.get(id=transaction_id)
+            except Transaction.DoesNotExist:
+                return Response({'error': 'Transaction not found'}, status=status.HTTP_404_NOT_FOUND)
+            
+            # Update transaction status
+            transaction.status = 'failed'
+            transaction.description = f"{transaction.description} - Failed: {reason}"
+            transaction.save()
+            
+            logger.info(f"Transaction {transaction_id} marked as failed by {request.user.erp_id}")
+            
+            # Send failure email
+            send_payment_failed_email(transaction.student, transaction, transaction.student.user.email)
+            
+            return Response({
+                'message': 'Payment marked as failed successfully',
+                'transaction_id': transaction_id,
+                'status': 'failed'
+            })
+        except Exception as e:
+            logger.error(f"Error marking payment as failed: {str(e)}")
+            return Response({'error': str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+    
+    @swagger_auto_schema(
+        operation_description="Process refund for a payment (Staff/Admin only)",
+        request_body=openapi.Schema(
+            type=openapi.TYPE_OBJECT,
+            properties={
+                'transaction_id': openapi.Schema(type=openapi.TYPE_INTEGER, description='Transaction ID'),
+                'reason': openapi.Schema(type=openapi.TYPE_STRING, description='Reason for refund'),
+            },
+            required=['transaction_id']
+        ),
+        responses={200: 'Refund processed successfully'}
+    )
+    @action(detail=False, methods=['post'], permission_classes=[IsStaffOrAdmin])
+    def process_refund(self, request):
+        """Process refund for a payment (Staff/Admin only)"""
+        try:
+            transaction_id = request.data.get('transaction_id')
+            reason = request.data.get('reason', 'Refund requested')
+            
+            if not transaction_id:
+                return Response({'error': 'transaction_id is required'}, status=status.HTTP_400_BAD_REQUEST)
+            
+            try:
+                transaction = Transaction.objects.get(id=transaction_id)
+            except Transaction.DoesNotExist:
+                return Response({'error': 'Transaction not found'}, status=status.HTTP_404_NOT_FOUND)
+            
+            if transaction.status != 'success':
+                return Response(
+                    {'error': 'Only successful payments can be refunded'},
+                    status=status.HTTP_400_BAD_REQUEST
+                )
+            
+            # Update transaction status
+            transaction.status = 'refunded'
+            transaction.description = f"{transaction.description} - Refunded: {reason}"
+            transaction.save()
+            
+            # Update student payment status
+            student = transaction.student
+            student.amount_paid -= transaction.amount
+            if student.amount_paid < student.total_fee:
+                student.payment_status = 'partial' if student.amount_paid > 0 else 'pending'
+            student.save()
+            
+            logger.info(f"Refund processed for transaction {transaction_id} by {request.user.erp_id}")
+            
+            # Send refund confirmation email
+            send_refund_confirmation_email(student, transaction, student.user.email)
+            
+            return Response({
+                'message': 'Refund processed successfully',
+                'transaction_id': transaction_id,
+                'refund_amount': float(transaction.amount),
+                'student_remaining_fee': float(student.get_remaining_fee())
+            })
+        except Exception as e:
+            logger.error(f"Error processing refund: {str(e)}")
             return Response({'error': str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
