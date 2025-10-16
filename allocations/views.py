@@ -404,7 +404,7 @@ class AllocationStatisticsViewSet(viewsets.ViewSet):
                 'student_address': openapi.Schema(type=openapi.TYPE_STRING, description='Student permanent address'),
                 'entrance_score': openapi.Schema(type=openapi.TYPE_NUMBER, description='Entrance exam score (0-100)', default=75),
                 'priority_score': openapi.Schema(type=openapi.TYPE_NUMBER, description='Priority score (0-100)', default=50),
-                'hostel_type': openapi.Schema(type=openapi.TYPE_STRING, description='Filter by hostel type (boys/girls/mixed)', required=False),
+                'hostel_type': openapi.Schema(type=openapi.TYPE_STRING, description='Filter by hostel type (boys/girls/mixed)'),
             },
             required=['college_address', 'student_address']
         ),

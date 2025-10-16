@@ -54,6 +54,7 @@ INSTALLED_APPS = [
     'staff',
     'allocations',
     'results',
+    'chatbot',
 ]
 
 MIDDLEWARE = [
