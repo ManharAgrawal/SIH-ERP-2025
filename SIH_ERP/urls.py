@@ -38,7 +38,8 @@ urlpatterns = [
     path('api/users/', include('users.urls')),
     path('api/students/', include('students.urls')),
     path('api/allocations/', include('allocations.urls')),
-    path('api/', include('staff.urls')),
+    path('api/results/', include('results.urls')),
+    path('api/staff/', include('staff.urls')),
 
     # Swagger UI
     re_path(r'^swagger(?P<format>\.json|\.yaml)$',schema_view.without_ui(cache_timeout=0), name='schema-json'),
